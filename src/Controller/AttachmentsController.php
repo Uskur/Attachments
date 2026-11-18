@@ -250,6 +250,9 @@ class AttachmentsController extends AppController
             if (!file_exists($attachment->path)) {
                 throw new \Exception("File {$attachment->path} cannot be read.");
             }
+            if ($attachment->filetype === 'image/svg+xml') {
+                return $this->serveSvg($attachment);
+            }
             $temporaryDirectory = null;
             $tempImage = null;
             try {
@@ -554,6 +557,44 @@ class AttachmentsController extends AppController
         if ($cacheMime === 'image/webp') {
             $response = $response->withSharable(false);
         }
+
+        if ($response->isNotModified($this->request)) {
+            return $response->withNotModified();
+        }
+
+        return $response;
+    }
+
+    /**
+     * Stream an SVG image without rasterizing it.
+     *
+     * SVG responses are sandboxed so the stored vector remains safe when opened
+     * directly as well as when embedded by an image element.
+     *
+     * @param \Uskur\Attachments\Model\Entity\Attachment $attachment Attachment.
+     * @return \Cake\Http\Response
+     */
+    private function serveSvg(Attachment $attachment): Response
+    {
+        $lastModified = filemtime($attachment->path);
+        if ($lastModified === false) {
+            throw new \Exception("File {$attachment->path} cannot be read.");
+        }
+        $response = $this->response->withFile(
+            $attachment->path,
+            ['download' => false, 'name' => $attachment->filename],
+        )
+            ->withType('image/svg+xml')
+            ->withHeader(
+                'Content-Security-Policy',
+                "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox",
+            )
+            ->withHeader('X-Content-Type-Options', 'nosniff')
+            ->withCache('-1 minute', '+6 month')
+            ->withExpires('+6 month')
+            ->withMustRevalidate(false)
+            ->withModified($lastModified)
+            ->withSharable(true);
 
         if ($response->isNotModified($this->request)) {
             return $response->withNotModified();

@@ -64,6 +64,11 @@ The plugin exposes:
 - `/attachments/file/*`
 - `/attachments/image/*`
 
+SVG files requested through `/attachments/image/*` are streamed without rasterization
+so their vector quality is preserved. Resize query parameters are not applied to SVGs;
+the embedding image element should set the intended display dimensions. SVG image
+responses include a restrictive content security policy and disable MIME sniffing.
+
 JSON extensions are scoped to the plugin routes only. The package no longer registers a
 global `Router::extensions()` hook.
 
