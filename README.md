@@ -28,6 +28,35 @@ The behavior reads uploaded files from `attachment_uploads` by default and store
 after the owning entity has been saved. It accepts PSR-7 uploaded files. Use the native request upload objects rather than
 legacy upload arrays.
 
+## Conventions
+
+- Use the default `attachment_uploads` form field unless an established feature
+  requires a different name. Configure `formFieldName` on the behavior when an
+  exception is necessary instead of translating field names in a controller.
+- Access attachments through the `Attachments` association created by the behavior.
+  Load that association with the owner rather than issuing owner-specific attachment
+  queries or recreating its `model` and `foreign_key` conditions.
+- Let the behavior persist valid uploads in `afterSave()` once the owner has been
+  saved. Owner controllers should save the owner entity; they should not call
+  `addUpload()` themselves or identify newly created rows by filename, hash, or other
+  synchronization logic.
+- The plugin is append-oriented and supports multiple attachments by default. A
+  feature that represents a single image may display the first associated attachment,
+  but it must enforce the single-attachment rule explicitly.
+- Remove an attachment through the `Attachments` table so its delete callbacks can
+  clean up local and object-storage files. An owner-specific delete action is
+  appropriate when the application needs owner-context authorization, user feedback,
+  or mutation logging; it must still use the plugin table lifecycle and verify that
+  the attachment belongs to that owner.
+- The current upload behavior does not provide atomic single-file replacement.
+  `replaceFile()` also deletes the existing attachment before saving its replacement.
+  When a feature requires safe, reusable replacement semantics, implement and test
+  that capability in this plugin rather than coordinating deletion, upload, and
+  storage cleanup independently in each owner controller.
+- Do not manipulate attachment paths, hashes, S3 objects, or stored files directly
+  from owner controllers. Those concerns belong to the plugin's table callbacks and
+  storage implementation.
+
 ## Routing
 
 The plugin exposes:
