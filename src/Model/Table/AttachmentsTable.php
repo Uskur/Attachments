@@ -12,6 +12,7 @@ use Cake\ORM\RulesChecker;
 use Cake\ORM\Table;
 use Cake\ORM\TableRegistry;
 use Cake\Validation\Validator;
+use InvalidArgumentException;
 use Psr\Http\Message\UploadedFileInterface;
 use RuntimeException;
 use Throwable;
@@ -112,10 +113,14 @@ class AttachmentsTable extends Table
                 return false;
             }
         }, 'registeredOwner', ['errorField' => 'foreign_key']);
-        $rules->addUpdate(static fn($attachment, $options) => !$attachment->isDirty('model')
-            && (!$attachment->isDirty('foreign_key') || (!empty($options['allowFolderTransfer'])
-                && in_array($attachment->model, ['FileFolders', 'Uskur/WebpageManager.FileFolders'], true))),
-            'immutableOwner', ['errorField' => 'foreign_key']);
+        $rules->addUpdate(
+            fn($attachment, $options) => !$attachment->isDirty('model')
+                && (!$attachment->isDirty('foreign_key') || !empty($options['allowOwnerTransfer'])
+                    || (!empty($options['allowFolderTransfer'])
+                        && in_array($attachment->model, ['FileFolders', 'Uskur/WebpageManager.FileFolders'], true))),
+            'immutableOwner',
+            ['errorField' => 'foreign_key'],
+        );
         $rules->add(static fn($attachment) => (!$attachment->isNew() && !$attachment->isDirty('md5'))
             || (is_string($attachment->md5) && preg_match('/^[a-f0-9]{32}$/D', $attachment->md5)),
             'validHash', ['errorField' => 'md5']);
@@ -127,14 +132,19 @@ class AttachmentsTable extends Table
                     'model' => $attachment->model, 'foreign_key' => $attachment->foreign_key,
                 ])->count() + 1);
         }, 'validSequence', ['errorField' => 'sequence']);
-        $rules->addUpdate(function ($attachment, $options) {
-            return (!empty($options['allowFolderTransfer']) && $attachment->isDirty('foreign_key')
-                && $attachment->sequence === null) || !$attachment->isDirty('sequence')
-                || (ctype_digit((string)$attachment->sequence)
-                && (int)$attachment->sequence >= 1 && (int)$attachment->sequence <= $this->find()->where([
-                    'model' => $attachment->model, 'foreign_key' => $attachment->foreign_key,
-                ])->count());
-        }, 'validSequence', ['errorField' => 'sequence']);
+        $rules->addUpdate(
+            function ($attachment, $options) {
+                return ((!empty($options['allowOwnerTransfer']) || !empty($options['allowFolderTransfer']))
+                    && $attachment->isDirty('foreign_key')
+                    && $attachment->sequence === null) || !$attachment->isDirty('sequence')
+                    || (ctype_digit((string)$attachment->sequence)
+                    && (int)$attachment->sequence >= 1 && (int)$attachment->sequence <= $this->find()->where([
+                        'model' => $attachment->model, 'foreign_key' => $attachment->foreign_key,
+                    ])->count());
+            },
+            'validSequence',
+            ['errorField' => 'sequence'],
+        );
 
         return $rules;
     }
@@ -149,6 +159,79 @@ class AttachmentsTable extends Table
         }
 
         return TableRegistry::getTableLocator()->get($alias);
+    }
+
+    /**
+     * Transfer every attachment from one persisted owner to another owner of the same model.
+     *
+     * Attachment identities and stored bytes are preserved. Moved attachments are appended
+     * to the destination owner's sequence.
+     *
+     * @param \Cake\Datasource\EntityInterface $sourceOwner Current owner.
+     * @param \Cake\Datasource\EntityInterface $targetOwner Destination owner.
+     * @return int Number of transferred attachments.
+     */
+    public function transferOwnerAttachments(EntityInterface $sourceOwner, EntityInterface $targetOwner): int
+    {
+        $model = $sourceOwner->getSource();
+        $sourceOwnerId = (string)$sourceOwner->get('id');
+        $targetOwnerId = (string)$targetOwner->get('id');
+        if (!is_string($model) || $model === '' || $model !== $targetOwner->getSource()) {
+            throw new InvalidArgumentException('Attachment owners must use the same registered model.');
+        }
+
+        $ownerTable = $this->getOwnerTable($model);
+        if (
+            $sourceOwnerId === '' || $targetOwnerId === ''
+            || !$ownerTable->exists(['id' => $sourceOwnerId])
+            || !$ownerTable->exists(['id' => $targetOwnerId])
+        ) {
+            throw new InvalidArgumentException('Attachment owners must be persisted records.');
+        }
+        if ($sourceOwnerId === $targetOwnerId) {
+            return 0;
+        }
+
+        $context = [
+            'model' => $model,
+            'source_foreign_key' => $sourceOwnerId,
+            'target_foreign_key' => $targetOwnerId,
+        ];
+        $attachment = null;
+        try {
+            return $this->getConnection()->transactional(function () use (
+                $model,
+                $sourceOwnerId,
+                $targetOwnerId,
+                $context,
+                &$attachment,
+            ): int {
+                $attachments = $this->find()->where([
+                    $this->aliasField('model') => $model,
+                    $this->aliasField('foreign_key') => $sourceOwnerId,
+                ])->orderBy([$this->aliasField('sequence') => 'ASC'])->all();
+                $count = 0;
+
+                foreach ($attachments as $attachment) {
+                    $attachment->set('foreign_key', $targetOwnerId);
+                    $attachment->set('sequence', null);
+                    $this->saveOrFail($attachment, ['allowOwnerTransfer' => true]);
+                    Log::write('info', 'Attachment owner transferred.', $context + [
+                        'attachment_id' => $attachment->get('id'),
+                    ]);
+                    $count++;
+                }
+
+                return $count;
+            });
+        } catch (Throwable $exception) {
+            Log::write('error', 'Attachment owner could not be transferred.', $context + [
+                'attachment_id' => $attachment?->get('id'),
+                'exception' => $exception::class,
+                'errors' => $attachment?->getErrors() ?? [],
+            ]);
+            throw $exception;
+        }
     }
 
     /**

@@ -16,6 +16,7 @@ if ($connection->config()['database'] !== 'test') {
     throw new RuntimeException('Tests require the dedicated test database named test.');
 }
 // A generic owner table keeps package tests independent of host domain models.
+$connection->execute('DROP TABLE IF EXISTS attachment_test_owners');
 $schema = new TableSchema('attachment_test_owners');
 $schema->addColumn('id', ['type' => 'uuid', 'null' => false]);
 $schema->addColumn('name', ['type' => 'string', 'length' => 100, 'null' => false]);

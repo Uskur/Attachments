@@ -10,6 +10,7 @@ use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
 use Cake\Core\Configure;
 use Cake\Datasource\ConnectionManager;
+use Cake\Event\EventInterface;
 use Cake\ORM\Table;
 use Cake\ORM\TableRegistry;
 use Cake\TestSuite\TestCase;
@@ -287,6 +288,58 @@ class AttachmentsTableTest extends TestCase
         $attachment->md5 = '../../outside';
         $this->assertFalse($attachment->path);
         $this->assertNull($attachment->s3_path);
+    }
+
+    public function testOwnerAttachmentsCanBeTransferredThroughTheTrustedApi(): void
+    {
+        $table = $this->storageTable();
+        $owners = TableRegistry::getTableLocator()->get('Owners');
+
+        $this->assertSame(1, $table->transferOwnerAttachments(
+            $owners->get(self::OWNER),
+            $owners->get(self::FOREIGN_OWNER),
+        ));
+
+        $attachment = $table->get(self::FILE);
+        $this->assertSame('Owners', $attachment->model);
+        $this->assertSame(self::FOREIGN_OWNER, $attachment->foreign_key);
+        $this->assertSame(2, $attachment->sequence);
+        $this->assertSame(md5('Owned bytes'), $attachment->md5);
+        $this->assertSame('Owned bytes', file_get_contents($attachment->path));
+        $this->assertSame(1, $table->get(self::FOREIGN_FILE)->sequence);
+    }
+
+    public function testOwnerAttachmentTransferRollsBackAsOneOperation(): void
+    {
+        $connection = ConnectionManager::get('test');
+        $connection->update('attachments', [
+            'foreign_key' => self::OWNER,
+            'sequence' => 2,
+        ], ['id' => self::FOREIGN_FILE]);
+        $table = $this->storageTable();
+        $table->getEventManager()->on(
+            'Model.beforeSave',
+            static function (EventInterface $event, Attachment $attachment): void {
+                if ($attachment->id === self::FOREIGN_FILE) {
+                    $event->setResult(false);
+                    $event->stopPropagation();
+                }
+            },
+        );
+        $owners = TableRegistry::getTableLocator()->get('Owners');
+
+        try {
+            $table->transferOwnerAttachments(
+                $owners->get(self::OWNER),
+                $owners->get(self::FOREIGN_OWNER),
+            );
+            $this->fail('A failed attachment transfer must propagate.');
+        } catch (Exception) {
+            $this->assertSame(self::OWNER, $table->get(self::FILE)->foreign_key);
+            $this->assertSame(1, $table->get(self::FILE)->sequence);
+            $this->assertSame(self::OWNER, $table->get(self::FOREIGN_FILE)->foreign_key);
+            $this->assertSame(2, $table->get(self::FOREIGN_FILE)->sequence);
+        }
     }
 
     public function testUploadInspectsBytesAndRemovesStagingFile(): void
