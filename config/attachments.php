@@ -12,7 +12,8 @@
 
 $config = [
     'Attachment' => [
-        'path' => env('ATTACHMENT_PATH', '/tmp/filestorage'),
+        'storage' => env('ATTACHMENT_STORAGE'),
+        'path' => env('ATTACHMENT_PATH'),
         's3-endpoint' => env('ATTACHMENT_S3_ENDPOINT', false),
         's3-region' => env('ATTACHMENT_S3_REGION', null),
         's3-key' => env('ATTACHMENT_S3_KEY', null),

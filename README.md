@@ -74,9 +74,19 @@ global `Router::extensions()` hook.
 
 ## Storage
 
-Local files are stored under `Configure::read('Attachment.path')`, sharded by MD5
-prefix. If S3 settings are configured, files are also pushed to object storage and can
-be fetched back to local disk when needed.
+When plugin bootstrap is enabled, set both `ATTACHMENT_STORAGE` and
+`ATTACHMENT_PATH` before loading the plugin. The mode is required, including
+when upgrading from versions that inferred it from the S3 endpoint. Use an
+absolute, writable directory dedicated to the database that owns the files.
+
+- `local` stores files under `Attachment.path`, sharded by MD5 prefix. Leave
+  all `ATTACHMENT_S3_*` settings unset.
+- `s3` also uploads files to object storage and fetches missing local files
+  on demand. Set `ATTACHMENT_S3_ENDPOINT`, `ATTACHMENT_S3_REGION`,
+  `ATTACHMENT_S3_BUCKET`, `ATTACHMENT_S3_KEY` and `ATTACHMENT_S3_SECRET`.
+
+Hosts that disable plugin bootstrap must provide the equivalent CakePHP
+settings, including `Attachment.storage` and `Attachment.path`, themselves.
 
 ## Authorization and upgrades
 

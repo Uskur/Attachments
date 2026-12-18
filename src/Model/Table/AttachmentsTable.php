@@ -60,7 +60,7 @@ class AttachmentsTable extends Table
             'dependent' => true, 'cascadeCallbacks' => true,
         ]);
 
-        if (Configure::read('Attachment.s3-endpoint')) {
+        if (Configure::read('Attachment.storage') === 's3') {
             $config = [
                 'version' => 'latest',
                 'region' => Configure::read('Attachment.s3-region'),

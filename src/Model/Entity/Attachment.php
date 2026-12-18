@@ -72,7 +72,7 @@ class Attachment extends Entity
 
         if (
             !file_exists($filePath) &&
-            Configure::read('Attachment.s3-endpoint') &&
+            Configure::read('Attachment.storage') === 's3' &&
             empty($this->tmpPath) &&
             empty($this->upload)
         ) {
@@ -183,7 +183,7 @@ class Attachment extends Entity
      */
     protected function _getS3Attributes()
     {
-        if (!Configure::read('Attachment.s3-endpoint')) {
+        if (Configure::read('Attachment.storage') !== 's3') {
             return false;
         }
 
