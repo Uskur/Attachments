@@ -9,8 +9,10 @@ use Aws\Result;
 use Aws\S3\Exception\S3Exception;
 use Aws\S3\S3Client;
 use Cake\Core\Configure;
+use Cake\Database\Exception\QueryException;
 use Cake\Datasource\ConnectionManager;
 use Cake\Event\EventInterface;
+use Cake\ORM\Exception\PersistenceFailedException;
 use Cake\ORM\Table;
 use Cake\ORM\TableRegistry;
 use Cake\TestSuite\TestCase;
@@ -18,6 +20,7 @@ use DateTimeImmutable;
 use Exception;
 use FilesystemIterator;
 use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\Utils;
 use InvalidArgumentException;
 use Laminas\Diactoros\UploadedFile;
 use RecursiveDirectoryIterator;
@@ -47,6 +50,7 @@ class AttachmentsTableTest extends TestCase
         $this->storageConfiguration = Configure::read('Attachment');
         $this->storagePath = sys_get_temp_dir() . '/attachment-test-' . bin2hex(random_bytes(8));
         mkdir($this->storagePath);
+        Configure::write('Attachment.storage', 'local');
         Configure::write('Attachment.path', $this->storagePath);
         Configure::write('Attachment.s3-endpoint', false);
         Configure::write('Attachment.models', [
@@ -118,6 +122,133 @@ class AttachmentsTableTest extends TestCase
     private function missingObject(): S3Exception
     {
         return new S3Exception('Missing test object.', new Command('HeadObject'), ['response' => new Response(404)]);
+    }
+
+    public function testImportPreservesDistinctRecordsAndNestedOwnership(): void
+    {
+        $table = $this->storageTable();
+        $import = $table->newImport();
+        $bytes = 'Imported document';
+        $file = $this->sourceFile($bytes);
+        $hash = md5($bytes);
+        $metadata = $import->registerFile($file, $hash, hash('sha256', $bytes));
+        $this->assertSame('text/plain', $metadata['filetype']);
+        $this->assertFileDoesNotExist($table->localPath($hash));
+        $first = '11111111-1111-4111-8111-111111111111';
+        $second = '22222222-2222-4222-8222-222222222222';
+        $child = '77777777-7777-4777-8777-777777777777';
+        $row = [
+            'model' => 'Owners', 'foreign_key' => self::OWNER,
+            'filename' => 'report.txt', 'details' => '{"title":"Report"}', 'created' => '2025-02-01 15:00:00',
+            'md5' => $hash, 'size' => 100, 'filetype' => 'image/jpeg',
+        ];
+        $import->save([
+            ['id' => $child, 'model' => 'Attachments', 'foreign_key' => $first, 'sequence' => 1] + $row,
+            ['id' => $second, 'sequence' => 3] + $row,
+            ['id' => $first, 'sequence' => 2] + $row,
+        ]);
+        $record = $table->get($first);
+        $this->assertSame('report.txt', $record->filename);
+        $this->assertSame('Report', $record->getDetail('title'));
+        $this->assertSame($row['created'], $record->created->format('Y-m-d H:i:s'));
+        $this->assertSame(strlen($bytes), $record->size);
+        $this->assertSame('text/plain', $record->filetype);
+        $this->assertSame(2, $record->sequence);
+        $this->assertSame(3, $table->get($second)->sequence);
+        $this->assertSame($first, $table->get($child)->foreign_key);
+        $this->assertSame($bytes, file_get_contents($record->path));
+        $this->assertFileExists($file);
+        $table->getConnection()->rollback();
+        $import->rollback();
+        $this->assertFileDoesNotExist($table->localPath($hash));
+    }
+
+    public function testImportRejectsMissingOwnerAndExistingIdentifier(): void
+    {
+        $table = $this->storageTable();
+        $import = $table->newImport();
+        $bytes = 'New file';
+        $hash = md5($bytes);
+        $import->registerFile($this->sourceFile($bytes), $hash, hash('sha256', $bytes));
+        $row = [
+            'id' => '11111111-1111-4111-8111-111111111111', 'model' => 'Owners',
+            'foreign_key' => '22222222-2222-4222-8222-222222222222', 'md5' => $hash, 'filename' => 'new.txt',
+        ];
+        try {
+            $import->save([$row]);
+            $this->fail('A missing owner must fail the registered owner rule.');
+        } catch (PersistenceFailedException $e) {
+            $this->assertNotEmpty($e->getEntity()->getError('foreign_key'));
+        }
+        $row['id'] = self::FILE;
+        $row['foreign_key'] = self::OWNER;
+        try {
+            $import->save([$row]);
+            $this->fail('An assigned ID must never turn an import into an update.');
+        } catch (QueryException $e) {
+            $this->assertSame('First.txt', $table->get(self::FILE)->filename);
+        }
+        $this->assertFileDoesNotExist($table->localPath($hash));
+    }
+
+    public function testImportVerifiesRemoteBytesOnceAndRollsBackOnlyNewObjects(): void
+    {
+        $bytes = 'Remote document';
+        $handler = new MockHandler([
+            $this->missingObject(),
+            function ($command) {
+                $this->assertSame('PutObject', $command->getName());
+                $this->assertSame('*', $command['IfNoneMatch']);
+
+                return new Result();
+            },
+            new Result(['Body' => Utils::streamFor($bytes)]),
+            new Result(),
+        ]);
+        $table = $this->storageTable($this->s3Client($handler));
+        $import = $table->newImport();
+        $hash = md5($bytes);
+        $path = $table->localPath($hash);
+        if (!is_dir(dirname($path))) {
+            mkdir(dirname($path));
+        }
+        file_put_contents($path, $bytes);
+        $import->registerFile($this->sourceFile($bytes), $hash, hash('sha256', $bytes));
+        $row = ['model' => 'Owners', 'foreign_key' => self::OWNER, 'filename' => 'shared.txt', 'md5' => $hash];
+        $import->save([
+            ['id' => '11111111-1111-4111-8111-111111111111'] + $row,
+            ['id' => '22222222-2222-4222-8222-222222222222'] + $row,
+        ]);
+        $this->assertSame('GetObject', $handler->getLastCommand()->getName());
+        $table->getConnection()->rollback();
+        $import->rollback();
+        $this->assertSame('DeleteObject', $handler->getLastCommand()->getName());
+        $this->assertFileExists($path);
+        $this->assertCount(0, $handler);
+    }
+
+    public function testImportNeverReplacesOrDeletesConflictingRemoteContent(): void
+    {
+        $handler = new MockHandler([new Result(), new Result(['Body' => Utils::streamFor('different')])]);
+        $table = $this->storageTable($this->s3Client($handler));
+        $import = $table->newImport();
+        $bytes = 'New document';
+        $hash = md5($bytes);
+        $import->registerFile($this->sourceFile($bytes), $hash, hash('sha256', $bytes));
+        try {
+            $import->save([[
+                'id' => '11111111-1111-4111-8111-111111111111', 'model' => 'Owners',
+                'foreign_key' => self::OWNER, 'filename' => 'new.txt', 'md5' => $hash,
+            ]]);
+            $this->fail('Remote checksum conflict was ignored.');
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString('checksum mismatch', $e->getMessage());
+        }
+        $table->getConnection()->rollback();
+        $import->rollback();
+        $this->assertFileDoesNotExist($table->localPath($hash));
+        $this->assertSame('GetObject', $handler->getLastCommand()->getName());
+        $this->assertCount(0, $handler);
     }
 
     public function testDeletionWaitsForTheOuterCommitAndRollbackPreservesBytes(): void

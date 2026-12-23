@@ -16,6 +16,7 @@ use InvalidArgumentException;
 use Psr\Http\Message\UploadedFileInterface;
 use RuntimeException;
 use Throwable;
+use Uskur\Attachments\Model\AttachmentImport;
 use Uskur\Attachments\Model\Entity\Attachment;
 
 /**
@@ -316,6 +317,12 @@ class AttachmentsTable extends Table
         }
     }
 
+    /** Create an isolated import batch for caller-assigned IDs and already authorized owners. */
+    public function newImport(): AttachmentImport
+    {
+        return new AttachmentImport($this);
+    }
+
     /**
      * Save an existing file as an attachment.
      *
@@ -389,24 +396,53 @@ class AttachmentsTable extends Table
         if (!$attachment->tmpPath) {
             return;
         }
+        $import = $options['attachmentImport'] ?? null;
         $path = $this->localPath($attachment->md5);
+        if ($import && (is_link($path) || is_link(dirname($path)))) {
+            throw new RuntimeException('Unsafe attachment storage path.');
+        }
         if (!is_file($path)) {
             if (!is_dir(dirname($path)) && !mkdir(dirname($path), 0775, true) && !is_dir(dirname($path))) {
                 throw new RuntimeException('Attachment storage directory could not be created.');
             }
             $temporary = tempnam(dirname($path), 'attachment-');
             try {
-                if ($temporary === false || !copy($attachment->tmpPath, $temporary) || !rename($temporary, $path)) {
+                if (
+                    $temporary === false || !copy($attachment->tmpPath, $temporary)
+                    || !($import ? link($temporary, $path) : rename($temporary, $path))
+                ) {
                     throw new RuntimeException('Attachment bytes could not be stored.');
                 }
+                $import?->created($attachment->md5, 'local');
             } finally {
                 if ($temporary !== false && is_file($temporary)) {
                     unlink($temporary);
                 }
             }
         }
-        if ($this->s3bucket !== false && !$this->s3client->doesObjectExistV2($this->s3bucket, $attachment->s3_path)) {
-            $this->putToS3($attachment, $path);
+        if ($import && hash_file('sha256', $path) !== $options['expectedSha256']) {
+            throw new RuntimeException('Local attachment checksum mismatch.');
+        }
+        if ($this->s3bucket !== false) {
+            if (!$this->s3client->doesObjectExistV2($this->s3bucket, $attachment->s3_path)) {
+                $this->putToS3($attachment, $path, $import !== null);
+                $import?->created($attachment->md5, 's3');
+            }
+            if ($import) {
+                $result = $this->s3client->getObject(['Bucket' => $this->s3bucket, 'Key' => $attachment->s3_path]);
+                $digest = hash_init('sha256');
+                $body = $result['Body'];
+                try {
+                    while (!$body->eof()) {
+                        hash_update($digest, $body->read(65536));
+                    }
+                } finally {
+                    $body->close();
+                }
+                if (hash_final($digest) !== $options['expectedSha256']) {
+                    throw new RuntimeException('Remote attachment checksum mismatch.');
+                }
+            }
         }
         $attachment->tmpPath = null;
     }
@@ -588,19 +624,19 @@ class AttachmentsTable extends Table
     }
 
     /** Retryable cleanup; database references always take precedence over deletion. */
-    public function removeUnreferencedFile(string $hash): bool
+    public function removeUnreferencedFile(string $hash, bool $local = true, bool $remote = true): bool
     {
         try {
-            return $this->getConnection()->transactional(function () use ($hash): bool {
+            return $this->getConnection()->transactional(function () use ($hash, $local, $remote): bool {
                 $path = $this->localPath($hash);
                 $references = $this->find()->select(['id'])->where(['md5' => $hash])->epilog('FOR UPDATE')->all();
                 if (!$references->isEmpty()) {
                     return true;
                 }
-                if ($this->s3bucket !== false) {
+                if ($remote && $this->s3bucket !== false) {
                     $this->s3client->deleteObject(['Bucket' => $this->s3bucket, 'Key' => substr($hash, 0, 2) . '/' . $hash]);
                 }
-                if (is_file($path) && !unlink($path)) {
+                if ($local && is_file($path) && !unlink($path)) {
                     throw new RuntimeException('Unreferenced attachment bytes could not be removed.');
                 }
                 return true;
@@ -691,16 +727,17 @@ class AttachmentsTable extends Table
      *
      * @param \Uskur\Attachments\Model\Entity\Attachment $attachment Attachment entity.
      * @param string $path Local file path.
+     * @param bool $createOnly Reject concurrent writes instead of overwriting.
      * @return void
      */
-    private function putToS3(Attachment $attachment, string $path): void
+    private function putToS3(Attachment $attachment, string $path, bool $createOnly = false): void
     {
         try {
             $this->s3client->putObject([
                 'Bucket' => $this->s3bucket,
                 'Key' => $attachment->s3_path,
                 'SourceFile' => $path,
-            ]);
+            ] + ($createOnly ? ['IfNoneMatch' => '*'] : []));
         } catch (\Exception $e) {
             throw new \Exception("File {$path} could not be moved to S3 bucket");
         }

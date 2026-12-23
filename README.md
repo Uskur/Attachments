@@ -57,6 +57,40 @@ legacy upload arrays.
   from owner controllers. Those concerns belong to the plugin's table callbacks and
   storage implementation.
 
+## Importing existing attachments
+
+Use `AttachmentsTable::newImport()` when a trusted caller needs to assign new
+UUIDs before saving records, including when multiple records share one file.
+Use a separate batch per transaction. Prepare the destination records with
+authorized, registered owners. Authorize the destination in the host before
+calling this API. Never pass request data directly to the batch.
+
+```php
+$batch = $attachments->newImport();
+foreach ($sources as $source) {
+    $metadata = $batch->registerFile($source['path'], $source['md5'], $source['sha256']);
+}
+try {
+    $attachments->getConnection()->transactional(function () use ($batch, $rows) {
+        // Save the destination owners first on this connection.
+        $batch->save($rows);
+    });
+} catch (Throwable $error) {
+    $batch->rollback();
+    throw $error;
+}
+```
+
+Each source is a trusted local staging path. The caller retains and removes
+staging files after use. Registration verifies the digests and returns inspected
+`md5`, `filetype` and `size`. Each row needs a fresh `id`, `model`, `foreign_key`
+and registered `md5`. Optional fields are `filename`, `details` (stored string),
+`created` and `sequence`. Use valid one-based positions within each owner.
+Nested attachments may refer to other new IDs in the batch. The table saves
+each record through the ORM and stores bytes once per hash. If the transaction
+fails, call `rollback()` after the database rolls back to remove only new,
+unreferenced local files and S3 objects.
+
 ## Routing
 
 The plugin exposes:
