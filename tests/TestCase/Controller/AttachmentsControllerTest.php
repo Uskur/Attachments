@@ -4,8 +4,6 @@ declare(strict_types=1);
 namespace Uskur\Attachments\Test\TestCase\Controller;
 
 use Cake\Core\Configure;
-use Cake\Event\EventInterface;
-use Cake\Event\EventManager;
 use Cake\TestSuite\IntegrationTestTrait;
 use Cake\TestSuite\TestCase;
 use FilesystemIterator;
@@ -13,6 +11,7 @@ use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use Uskur\Attachments\Test\Fixture\OwnersFixture;
 use Uskur\Attachments\Test\Fixture\SvgAttachmentsFixture;
+use Uskur\Attachments\Test\TestApp\Application;
 
 class AttachmentsControllerTest extends TestCase
 {
@@ -24,40 +23,27 @@ class AttachmentsControllerTest extends TestCase
 
     public array $fixtures = [OwnersFixture::class, SvgAttachmentsFixture::class];
 
-    private mixed $storageConfiguration;
-
     private string $storagePath;
 
     private string $svg;
 
-    private mixed $controllerInitListener;
-
     protected function setUp(): void
     {
         parent::setUp();
-        Configure::write('Auth.Authorization.enable', false);
-        $this->storageConfiguration = Configure::read('Attachment');
+        $this->configApplication(Application::class, [dirname(__DIR__, 3) . '/config']);
         $this->storagePath = sys_get_temp_dir() . '/attachment-controller-test-' . bin2hex(random_bytes(8));
         mkdir($this->storagePath);
+        Configure::write('Attachment.storage', 'local');
         Configure::write('Attachment.path', $this->storagePath);
-        Configure::write('Attachment.s3-endpoint', false);
         $this->svg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60">'
             . '<rect width="120" height="60" fill="#336699"/></svg>';
         $directory = $this->storagePath . DS . substr(self::SVG_HASH, 0, 2);
         mkdir($directory);
         file_put_contents($directory . DS . self::SVG_HASH, $this->svg);
-        $storagePath = $this->storagePath;
-        $this->controllerInitListener = static function (EventInterface $event) use ($storagePath): void {
-            Configure::write('Attachment.path', $storagePath);
-            Configure::write('Attachment.s3-endpoint', false);
-        };
-        EventManager::instance()->on('Controller.initialize', $this->controllerInitListener);
-        $this->configRequest(['environment' => ['HTTP_HOST' => 'test.pnc.ddev.site']]);
     }
 
     protected function tearDown(): void
     {
-        EventManager::instance()->off('Controller.initialize', $this->controllerInitListener);
         $iterator = new RecursiveIteratorIterator(
             new RecursiveDirectoryIterator($this->storagePath, FilesystemIterator::SKIP_DOTS),
             RecursiveIteratorIterator::CHILD_FIRST,
@@ -66,7 +52,6 @@ class AttachmentsControllerTest extends TestCase
             $file->isDir() ? rmdir($file->getPathname()) : unlink($file->getPathname());
         }
         rmdir($this->storagePath);
-        Configure::write('Attachment', $this->storageConfiguration);
         parent::tearDown();
     }
 
