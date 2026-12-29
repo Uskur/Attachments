@@ -8,6 +8,17 @@ use Uskur\Attachments\Model\Entity\Attachment;
 
 class AttachmentTest extends TestCase
 {
+    public function testMp4CanGeneratePreviewByMimeType(): void
+    {
+        foreach (['clip.mp4', 'clip'] as $filename) {
+            $attachment = new Attachment(['filetype' => 'video/mp4', 'filename' => $filename]);
+            $this->assertTrue($attachment->canGeneratePreview());
+        }
+
+        $attachment = new Attachment(['filetype' => 'application/octet-stream', 'filename' => 'clip.mp4']);
+        $this->assertFalse($attachment->canGeneratePreview());
+    }
+
     public function testOwnerAndStorageFieldsAreNotMassAssignable(): void
     {
         $fields = ['id', 'model', 'foreign_key', 'md5', 'size', 'filetype', 'sequence', 'created', 'upload', 'tmpPath'];

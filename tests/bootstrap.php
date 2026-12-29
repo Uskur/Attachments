@@ -20,6 +20,8 @@ $schema = new TableSchema('attachment_test_owners');
 $schema->addColumn('id', ['type' => 'uuid', 'null' => false]);
 $schema->addColumn('name', ['type' => 'string', 'length' => 100, 'null' => false]);
 $schema->addConstraint('primary', ['type' => 'primary', 'columns' => ['id']]);
-foreach ($schema->createSql($connection) as $statement) {
-    $connection->execute($statement);
+if (!in_array('attachment_test_owners', $connection->getSchemaCollection()->listTables(), true)) {
+    foreach ($schema->createSql($connection) as $statement) {
+        $connection->execute($statement);
+    }
 }

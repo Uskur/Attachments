@@ -150,7 +150,7 @@ class Attachment extends Entity
     public function canGeneratePreview(): bool
     {
         $filetype = (string)($this->filetype ?? '');
-        if (str_starts_with($filetype, 'image/') || $filetype === 'application/pdf') {
+        if (str_starts_with($filetype, 'image/') || in_array($filetype, ['application/pdf', 'video/mp4'], true)) {
             return true;
         }
 
