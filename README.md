@@ -22,6 +22,16 @@ $this->addBehavior('Uskur/Attachments.Attachments');
 - optional S3-backed storage
 - image resizing for previews and frontend delivery
 
+### MP4 thumbnails
+
+FFmpeg is optional. To enable MP4 thumbnails, install it in the web runtime and
+make `ffmpeg` available on the PHP worker's `PATH`. The image endpoint extracts
+and caches a still from the first video track of a `video/mp4` attachment on
+demand. Standard image sizing and crop
+options apply. If FFmpeg is unavailable the endpoint returns 501. If a frame
+cannot be extracted it returns 422. Video playback uses the separate inline file
+endpoint.
+
 ## Usage
 
 The behavior reads uploaded files from `attachment_uploads` by default and stores them

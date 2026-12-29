@@ -7,6 +7,7 @@ use Cake\Http\Exception\HttpException;
 use Cake\Http\Exception\NotImplementedException;
 use Cake\Http\Exception\UnprocessableContentException;
 use Cake\Http\Response;
+use Cake\Log\Log;
 use Cake\ORM\TableRegistry;
 use FilesystemIterator;
 use Gumlet\ImageResize;
@@ -242,19 +243,21 @@ class AttachmentsController extends AppController
         ));
         $cacheFile = $cacheFolder . DS . md5($id . $cacheKey);
         if (!file_exists($cacheFile)) {
-            if (!file_exists($cacheFolder)) {
-                mkdir($cacheFolder);
+            if (!is_dir($cacheFolder) && !@mkdir($cacheFolder) && !is_dir($cacheFolder)) {
+                throw new RuntimeException('The image cache directory could not be created.');
             }
             $attachment = $this->Attachments->get($id);
-            //@todo show mimetype icon if not an image type
-            if (!file_exists($attachment->path)) {
-                throw new \Exception("File {$attachment->path} cannot be read.");
-            }
             if ($attachment->filetype === 'image/svg+xml') {
+                if (!file_exists($attachment->path)) {
+                    throw new \Exception("File {$attachment->path} cannot be read.");
+                }
+
                 return $this->serveSvg($attachment);
             }
+            $videoPreview = $attachment->filetype === 'video/mp4';
             $temporaryDirectory = null;
             $tempImage = null;
+            $stagedPreview = null;
             try {
                 [$imagePath, $temporaryDirectory] = $this->previewImageSource($attachment);
                 if ($attachment->filetype === 'image/gif') {
@@ -321,9 +324,32 @@ class AttachmentsController extends AppController
                             $options['q'] = (int)round((100 - $options['q']) / 10);
                         }
                     }
-                    $image->save($cacheFile, $options['type'], $options['q']);
+                    if ($videoPreview) {
+                        $stagedPreview = tempnam($cacheFolder, 'mp4-preview-');
+                        if ($stagedPreview === false) {
+                            throw new RuntimeException('An MP4 preview staging file could not be created.');
+                        }
+                    }
+                    $image->save($stagedPreview ?? $cacheFile, $options['type'], $options['q']);
+                    if ($videoPreview) {
+                        if (!filesize($stagedPreview) || !rename($stagedPreview, $cacheFile)) {
+                            throw new RuntimeException('The MP4 preview could not be cached.');
+                        }
+                        Log::info('MP4 preview generated.', ['attachment_id' => $id]);
+                    }
                 }
+            } catch (Throwable $exception) {
+                if ($videoPreview) {
+                    Log::warning('MP4 preview generation failed.', [
+                        'attachment_id' => $id,
+                        'error_code' => $exception->getCode(),
+                    ]);
+                }
+                throw $exception;
             } finally {
+                if (is_string($stagedPreview) && is_file($stagedPreview)) {
+                    unlink($stagedPreview);
+                }
                 if ($tempImage !== null && $tempImage !== false && is_file($tempImage)) {
                     unlink($tempImage);
                 }
@@ -606,16 +632,28 @@ class AttachmentsController extends AppController
     /**
      * Return an image-readable source for an attachment.
      *
-     * Non-image previews optionally use LibreOffice. PDF and converted document
-     * sources are rasterized to their first page/slide in a temporary directory.
+     * MP4s use FFmpeg. Documents are rasterized to their first page or slide.
      *
      * @param \Uskur\Attachments\Model\Entity\Attachment $attachment Attachment.
      * @return array{0: string, 1: string|null} Image path and temporary directory.
      */
     private function previewImageSource(Attachment $attachment): array
     {
+        $ffmpeg = null;
+        if ($attachment->filetype === 'video/mp4') {
+            // Resolving the attachment path can download the full video from S3.
+            $ffmpeg = $this->findExecutable(['ffmpeg']);
+            if ($ffmpeg === null) {
+                throw new NotImplementedException('MP4 previews require FFmpeg.');
+            }
+        }
+
+        $sourcePath = $attachment->path;
+        if ($sourcePath === false || !is_file($sourcePath)) {
+            throw new \Exception("File {$sourcePath} cannot be read.");
+        }
         if (str_starts_with($attachment->filetype, 'image/')) {
-            return [$attachment->path, null];
+            return [$sourcePath, null];
         }
         if (!$attachment->canGeneratePreview()) {
             throw new HttpException('Preview generation is not supported for this file type.', 415);
@@ -623,12 +661,18 @@ class AttachmentsController extends AppController
 
         $temporaryDirectory = $this->createTemporaryDirectory();
         try {
-            $pdfPath = $attachment->path;
+            $imagePath = $temporaryDirectory . DS . 'preview.jpg';
+            if ($ffmpeg !== null) {
+                $this->extractVideoFrame($ffmpeg, $sourcePath, $imagePath);
+
+                return [$imagePath, $temporaryDirectory];
+            }
+
+            $pdfPath = $sourcePath;
             if ($attachment->filetype !== 'application/pdf') {
                 $pdfPath = $this->convertDocument($attachment, $temporaryDirectory);
             }
 
-            $imagePath = $temporaryDirectory . DS . 'preview.jpg';
             $imagick = new Imagick();
             try {
                 $imagick->setResolution(300, 300);
@@ -647,6 +691,26 @@ class AttachmentsController extends AppController
         } catch (Throwable $exception) {
             $this->removeDirectory($temporaryDirectory);
             throw $exception;
+        }
+    }
+
+    /**
+     * Extract the first frame of the primary video track from a local MP4.
+     */
+    private function extractVideoFrame(string $ffmpeg, string $sourcePath, string $imagePath): void
+    {
+        $this->runProcess([
+            $ffmpeg,
+            '-nostdin', '-loglevel', 'error',
+            '-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0',
+            '-threads', '1', '-max_pixels', '33554432', '-i', $sourcePath,
+            '-map', '0:V:0', '-frames:v', '1', '-filter_threads', '1',
+            '-vf', "scale=w='min(1920,iw)':h='min(1920,ih)':force_original_aspect_ratio=decrease",
+            '-update', '1', $imagePath,
+        ], 10, 'FFmpeg', 'MP4 preview generation', 'FFmpeg could not extract an MP4 preview.');
+
+        if (!is_file($imagePath) || (@getimagesize($imagePath)[2] ?? null) !== IMAGETYPE_JPEG) {
+            throw new UnprocessableContentException('No MP4 preview frame could be extracted.');
         }
     }
 
@@ -689,7 +753,13 @@ class AttachmentsController extends AppController
             $temporaryDirectory,
             $inputPath,
         ];
-        $this->runProcess($command, 30);
+        $this->runProcess(
+            $command,
+            30,
+            'LibreOffice',
+            'Document preview generation',
+            'LibreOffice could not convert this document.',
+        );
 
         $pdfPath = $temporaryDirectory . DS . 'document.pdf';
         if (!is_file($pdfPath)) {
@@ -706,10 +776,18 @@ class AttachmentsController extends AppController
      *
      * @param array<string> $command Command and arguments.
      * @param int $timeout Timeout in seconds.
+     * @param string $tool Name of the converter.
+     * @param string $operation Operation being performed.
+     * @param string $failureMessage Message for an unsuccessful exit.
      * @return void
      */
-    private function runProcess(array $command, int $timeout): void
-    {
+    private function runProcess(
+        array $command,
+        int $timeout,
+        string $tool,
+        string $operation,
+        string $failureMessage,
+    ): void {
         $pipes = [];
         $process = proc_open($command, [
             0 => ['pipe', 'r'],
@@ -717,7 +795,7 @@ class AttachmentsController extends AppController
             2 => ['pipe', 'w'],
         ], $pipes);
         if (!is_resource($process)) {
-            throw new NotImplementedException('LibreOffice could not be started.');
+            throw new NotImplementedException("{$tool} could not be started.");
         }
 
         fclose($pipes[0]);
@@ -733,7 +811,7 @@ class AttachmentsController extends AppController
                 fclose($pipes[1]);
                 fclose($pipes[2]);
                 proc_close($process);
-                throw new UnprocessableContentException('Document preview generation timed out.');
+                throw new UnprocessableContentException("{$operation} timed out.");
             }
             usleep(100000);
             $status = proc_get_status($process);
@@ -745,7 +823,7 @@ class AttachmentsController extends AppController
         $closeCode = proc_close($process);
         $exitCode = $status['exitcode'] >= 0 ? $status['exitcode'] : $closeCode;
         if ($exitCode !== 0) {
-            throw new UnprocessableContentException('LibreOffice could not convert this document.');
+            throw new UnprocessableContentException($failureMessage);
         }
     }
 
