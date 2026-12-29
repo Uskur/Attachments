@@ -251,6 +251,28 @@ class AttachmentsTableTest extends TestCase
         $this->assertCount(0, $handler);
     }
 
+    public function testFileAddedToImportBatchRollsBackItsLocalAndRemoteWrites(): void
+    {
+        $handler = new MockHandler([$this->missingObject(), new Result(), new Result()]);
+        $table = $this->storageTable($this->s3Client($handler));
+        $batch = $table->newImport();
+        $bytes = 'File folder import bytes';
+        $file = $this->sourceFile($bytes);
+        $owner = TableRegistry::getTableLocator()->get('Owners')->get(self::OWNER);
+        $attachment = $table->addFile($owner, $file, [], $batch);
+
+        $this->assertNotFalse($attachment);
+        $this->assertFileExists($table->localPath(md5($bytes)));
+        $this->assertSame('PutObject', $handler->getLastCommand()->getName());
+        $table->getConnection()->rollback();
+        $batch->rollback();
+
+        $this->assertFileDoesNotExist($table->localPath(md5($bytes)));
+        $this->assertFileExists($file);
+        $this->assertSame('DeleteObject', $handler->getLastCommand()->getName());
+        $this->assertCount(0, $handler);
+    }
+
     public function testDeletionWaitsForTheOuterCommitAndRollbackPreservesBytes(): void
     {
         $table = $this->storageTable();

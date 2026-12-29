@@ -13,6 +13,7 @@ use Cake\ORM\Table;
 use Cake\ORM\TableRegistry;
 use Cake\Validation\Validator;
 use InvalidArgumentException;
+use LogicException;
 use Psr\Http\Message\UploadedFileInterface;
 use RuntimeException;
 use Throwable;
@@ -329,10 +330,15 @@ class AttachmentsTable extends Table
      * @param \Cake\Datasource\EntityInterface $entity Related entity.
      * @param string $filePath Source file path.
      * @param array $details Extra details.
+     * @param \Uskur\Attachments\Model\AttachmentImport|null $import Batch that tracks files for rollback.
      * @return \Uskur\Attachments\Model\Entity\Attachment|false
      */
-    public function addFile($entity, $filePath, $details = [])
+    public function addFile($entity, $filePath, $details = [], ?AttachmentImport $import = null)
     {
+        if ($import !== null && !$this->getConnection()->inTransaction()) {
+            throw new LogicException('Attachment import requires an active transaction.');
+        }
+
         $fileName = basename($filePath);
         $fileSize = filesize($filePath);
         $fileMime = mime_content_type($filePath);
@@ -371,6 +377,10 @@ class AttachmentsTable extends Table
             return $existing;
         }
 
+        if ($import !== null) {
+            return $this->save($attachment, ['attachmentImport' => $import]);
+        }
+
         try {
             $saved = $this->save($attachment);
         } catch (Throwable $exception) {
@@ -397,6 +407,7 @@ class AttachmentsTable extends Table
             return;
         }
         $import = $options['attachmentImport'] ?? null;
+        $expectedSha256 = $options['expectedSha256'] ?? null;
         $path = $this->localPath($attachment->md5);
         if ($import && (is_link($path) || is_link(dirname($path)))) {
             throw new RuntimeException('Unsafe attachment storage path.');
@@ -420,7 +431,7 @@ class AttachmentsTable extends Table
                 }
             }
         }
-        if ($import && hash_file('sha256', $path) !== $options['expectedSha256']) {
+        if ($expectedSha256 !== null && hash_file('sha256', $path) !== $expectedSha256) {
             throw new RuntimeException('Local attachment checksum mismatch.');
         }
         if ($this->s3bucket !== false) {
@@ -428,7 +439,7 @@ class AttachmentsTable extends Table
                 $this->putToS3($attachment, $path, $import !== null);
                 $import?->created($attachment->md5, 's3');
             }
-            if ($import) {
+            if ($expectedSha256 !== null) {
                 $result = $this->s3client->getObject(['Bucket' => $this->s3bucket, 'Key' => $attachment->s3_path]);
                 $digest = hash_init('sha256');
                 $body = $result['Body'];
@@ -439,7 +450,7 @@ class AttachmentsTable extends Table
                 } finally {
                     $body->close();
                 }
-                if (hash_final($digest) !== $options['expectedSha256']) {
+                if (hash_final($digest) !== $expectedSha256) {
                     throw new RuntimeException('Remote attachment checksum mismatch.');
                 }
             }
